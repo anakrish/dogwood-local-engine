@@ -11,8 +11,26 @@ the **durable server** (`dogwood-server`), across policy count (10 / 100 / 1000 
 ## Running it
 
 ```text
-# Sequential per-decision latency (criterion). ~25 min including 10 000 policies.
+# Sequential reference decisions and server submission batches (criterion).
 cargo bench -p dogwood-performance --bench decide_latency
+
+# Compare the same in-process server workload with fsync every event and
+# periodic durability (32 events / 10 ms). Server timings cover 256 submissions
+# and a final flush; throughput is submissions/second. Periodic acknowledgements
+# have weaker crash guarantees. Filter out the reference and 10 000-policy cases.
+DOGWOOD_BENCH_DURABILITY=every-event cargo bench -p dogwood-performance --bench decide_latency -- \
+    'decide/server/.*/(10|100|1000)p$' --save-baseline every-event
+DOGWOOD_BENCH_DURABILITY=periodic cargo bench -p dogwood-performance --bench decide_latency -- \
+    'decide/server/.*/(10|100|1000)p$' --save-baseline periodic
+
+# Matched CPU-only reference/local evaluation after 200 history events, with no
+# encoding, log transactions, or syncs. Each timed call records and decides one
+# prebuilt Read: event 201, which every rule set allows, or (`-deny`) the same
+# Read moved to the latest blocked0 Login's server and session, which every rule
+# set denies. `compare/` (below) times the same two probes on every engine, Dogwood's
+# included, in one binary.
+cargo bench -p dogwood-performance --bench decide_latency -- \
+    '^decide/(reference|local)(-deny)?/.*/(10|100|1000)p$'
 
 # Does pinning help? Sweeps balanced session count against predicate shape.
 cargo bench -p dogwood-performance --bench pinning_sessions
@@ -37,6 +55,105 @@ cargo run --release -p dogwood-performance --bin load -- \
 The load harness scales its client count down to the offered rate, so low rates are
 honest: at 1 rps it uses one client, because a fixed pool of 16 would each have to
 send at least one request and would silently offer 16× the requested load.
+
+## Junco and TL;DR (`compare/`)
+
+`compare/` runs the matched reference/local workload above on two other engines, pinned to
+exact commits: [Junco](https://github.com/junco-org/junco-policy) and
+[TL;DR](https://github.com/anakrish/tldr) (with the
+[regorus](https://github.com/anakrish/regorus) `optional-vstd` branch it depends on). It is a
+standalone Cargo workspace, not a member of this one, so this workspace's builds and lockfile
+never need the external sources. `compare/scripts/fetch-external.sh` declares the pinned
+commits, clones them into `.external/` (git-ignored) under the sibling names TL;DR's manifest
+expects, checks each out detached, and verifies it; rerunning it is cheap.
+
+```text
+cd dogwood-performance/compare
+./scripts/fetch-external.sh
+
+# Untimed differential check: Dogwood local and reference, Junco (native `last 1h` windows and
+# the older cutoff encoding), and TL;DR observe the same events in both layouts (below), the
+# combined layout in both rule orders, and every verdict must agree: the 456-event stream with
+# 10 and with 7 sessions, the timed allow/deny probes after the 200-event preload, and targeted
+# Reads (session and server mismatch, ages 1 / 3600 / 3601 s, `blocked{N-1}`, an out-of-range and
+# a plain user), for N = 10 / 100 / 1000, unpinned and pinned. About 10 minutes.
+cargo +1.98.1 test --locked --release
+
+# Every engine in one bench binary, so they share the compiler, dependencies, allocator and
+# Criterion settings (20 samples, 3 s warm-up, 5 s measurement, flat sampling). Lanes
+# `compare/<engine>-<layout>-<probe>/<pinning>/<N>p`: engines `dogwood-local`, `junco-last`,
+# `junco-cutoff`, `tldr`; layouts `combined`, `separate`; probes `allow`, `deny` (equal work),
+# `deny-early` (combined only); plus `combined-allow` at 0p, each engine's fixed cost. About 35
+# minutes; the separate Dogwood lanes at N = 1000 take ~8 s per (untimed) setup.
+cargo +1.98.1 bench --locked --bench engines -- --save-baseline layouts
+
+# Dogwood's reference engine is opt-in: its untimed rebuild and preload (it rescans history)
+# takes seconds per iteration at N = 1000 and would dominate the run. The differential test
+# always checks it.
+COMPARE_REFERENCE=1 cargo +1.98.1 bench --locked --bench engines -- --save-baseline layouts
+
+# Quick wiring check before a full run (a couple of minutes): 10 samples, 0.2 s warm-up, 0.5 s
+# measurement, N in {0, 10, 100}, every layout, pinning, probe and verdict check. Its numbers
+# are not results; keep them in their own baseline.
+COMPARE_QUICK=1 cargo +1.98.1 bench --locked --bench engines -- --save-baseline quick
+./scripts/report.py --baseline quick --sizes 10,100
+
+# Consolidated view, Dogwood local as baseline: first each engine's fixed per-call cost (the
+# N = 0 lanes: one record+decide with no temporal policies, paid once per instance in the
+# separate layout); then one table, rows = probe x layout x pinning x N, each cell the total
+# time per event and its ratio to Dogwood local in the same row; then the marginal cost per
+# policy in the combined layout, (time at N - fixed cost) / N; with a legend. `--early` adds
+# the early-exit probe; `--ci` shows CI half-widths; `--reference` adds a Dogwood reference
+# column; `--sizes` picks N; `--view detail` prints the older per-probe tables (per-policy ns,
+# selected ratios).
+./scripts/report.py --baseline layouts
+
+# Where Dogwood's time goes: `is_authorized` split into temporal observe / evaluate, Cedar
+# evaluation, and the rest (request, entity store, response), per layout.
+cargo +1.98.1 bench --locked --bench breakdown
+```
+
+Two deployment layouts of `N` policies:
+
+- **combined**: one instance whose policy set holds all `N` (one Dogwood `Authorizer`, one Junco
+  `CompiledPolicy` and `History`, one TL;DR `Policy`), with one shared state;
+- **separate**: `N` independent instances, each holding one policy (plus Dogwood's Read permit,
+  or Junco's and TL;DR's Login rule) and its own state, each preloaded with the same events.
+  The timed probe goes to every instance, each records and decides it, and the event is denied
+  if any instance denies. No instance is skipped after a deny, since each must record the event,
+  so this layout has no early-exit probe.
+
+Each timed iteration records and decides one prebuilt event after the same 200-event preload as
+the reference/local lanes in `decide_latency`. Timed, per instance: Dogwood
+`Authorizer::is_authorized(&event)` (reduced to a verdict; the `Response` is dropped inside the
+timed region); Junco `History::push(record.clone())` (`push` takes the record by value, so the
+clone is a real per-instance cost) and `CompiledPolicy::decide`; TL;DR `Policy::decide` then
+`Policy::commit` (unconditionally: Dogwood records denied events too, whereas TL;DR's `check`
+commits only allowed ones). Untimed: converting generated events to each engine's input (once),
+rule loading and compilation, the preload (which runs every rule's decision path, so nothing
+compiles lazily in the timed call), and dropping state (Criterion's `iter_batched_ref` drops the
+state and the returned verdict after stopping the clock). Each lane checks its probe's verdict
+before timing. Login's default deny is an explicit forbid in Junco and TL;DR. Junco and TL;DR
+return at the first violated rule, whereas Dogwood evaluates every forbid: the `deny` probe
+places `r0` last in every engine's combined policy set (Dogwood's included), so every rule runs,
+and `deny-early` places it first. TL;DR's caps are its defaults except `rules` (2,048; the
+default is 64) and `bytes` (1 GiB); at 1,000 rules the policy estimates under 10 MB, so nothing
+is refused.
+
+Remaining asymmetries: Dogwood's `is_authorized` also builds and evaluates a Cedar request (the
+context from the temporal leaf values, the entity store with the schema's action entities, and
+Cedar evaluation of every lowered policy) and returns a `Response` with diagnostics; Junco and
+TL;DR decide directly from their rule state. `benches/breakdown.rs` measures that share. This
+crate's lockfile pins `smallvec` 1.16.2 (Junco requires `=1.16.2`) where the main workspace has
+1.16.6, so Dogwood's `rhai` and `parking_lot_core` build against it here.
+
+Junco's `last 1h` keeps only events with `_timestamp + 3600 >= now`, the same closed window as
+Dogwood's `formerly within 1h`; this crate sets `_timestamp` from the generated timestamp, as
+Junco's own window tests do, and drives `CompiledPolicy` directly because `RulePolicy` stamps the
+wall clock and appends only granted events. The `junco-cutoff` lane keeps the encoding used
+before Junco had windows (`timestamp >= start`, with the candidate's timestamp slot holding
+`now - 3600`). The pinned Junco is also checked out as `junco-policy-main`, the name TL;DR's
+benchmark-only `junco-oracle` crate expects; this crate does not build that crate.
 
 ## Read this before reading any number
 

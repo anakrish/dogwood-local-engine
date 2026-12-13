@@ -1,19 +1,17 @@
-//! Sequential per-decision latency: reference vs. server, across policy count
+//! Sequential reference/local decisions and server submission batches, across policy count
 //! (10 / 100 / 1000) and session pinning.
 //!
 //! # How a decision is measured
 //!
-//! Each iteration submits **one** event to an engine that has already been warmed
-//! with a fixed history, so the reported time is the marginal cost of one decision
-//! against that history — not an amortized average over a replay, which would hide
-//! the reference implementation's growth (its cost rises *with* history, so an
-//! average over a growing trace understates the steady-state cost).
+//! Reference and local iterations submit the same decision after the same fixed history. Server
+//! iterations submit a fixed batch and flush it, so periodic durability includes
+//! real fsyncs rather than measuring only a fresh engine's unsynced fast path.
+//! Server time is per batch; its throughput is per submission. Both durability
+//! modes traverse the same history depths, with setup and teardown untimed.
+//! The local lane uses the incremental engine without encoding or storage.
 //!
-//! The history is rebuilt per batch rather than per iteration, because building it
-//! costs far more than one decision and would swamp the signal. That means the
-//! measured engine keeps growing across a batch; criterion's per-iteration mean is
-//! therefore a mean over a window of history lengths, which is the honest
-//! compromise and is why [`HISTORY`] is held fixed across all variants.
+//! History grows during each server batch, but is rebuilt before the next one.
+//! This measures a fixed range of depths rather than a continuously growing trace.
 //!
 //! # Why the verdict cross-check comes first
 //!
@@ -24,11 +22,14 @@
 //! would silently make every correlation fail and turn this into a benchmark of the
 //! non-matching path. The check makes that failure loud.
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use std::time::Duration;
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use dogwood_language::Authorizer;
+use dogwood_local_engine::{Durability, LocalTemporalEngine};
 use dogwood_performance::driver::{ServerHarness, fsync_floor, run_reference, to_event, to_wire};
-use dogwood_performance::workload::{POLICY_COUNTS, Pinning, event_stream, lower};
+use dogwood_performance::workload::{GenEvent, POLICY_COUNTS, Pinning, event_stream, lower};
 
 /// Events of history each engine is warmed with before the measured decision.
 ///
@@ -52,6 +53,20 @@ const SERVERS: usize = 49;
 /// One `Login` (history) per this many events; the rest are `Read` decisions.
 const LOGIN_EVERY: usize = 5;
 
+const DURABILITY_BATCH: usize = 256;
+
+fn reference_authorizer(count: usize, pinning: Pinning) -> Authorizer {
+    Authorizer::new(lower(count, pinning))
+}
+
+fn local_authorizer(count: usize, pinning: Pinning) -> Authorizer {
+    Authorizer::builder(lower(count, pinning))
+        .temporal_engine(LocalTemporalEngine::new())
+        .partition_temporal()
+        .build()
+        .expect("local engine prepares")
+}
+
 /// Report the durability floor once, up front. Without it, the server's numbers
 /// invite attributing storage cost to the policy engine.
 fn report_floor() {
@@ -59,9 +74,9 @@ fn report_floor() {
     let per_ms = floor.as_secs_f64() * 1000.0;
     eprintln!("\n─── durability floor on this machine ───");
     eprintln!("  one fsync'd redb append: {per_ms:.3} ms");
-    eprintln!("  => server per-event latency cannot go below this,");
+    eprintln!("  => EveryEvent per-event latency cannot go below this,");
     eprintln!(
-        "     and its single-instance throughput ceiling is ~{:.0} events/s.",
+        "     and its single-instance storage ceiling is ~{:.0} events/s.",
         1.0 / floor.as_secs_f64()
     );
     eprintln!("  The reference implementation performs NO durable write, so any");
@@ -70,12 +85,30 @@ fn report_floor() {
 
 /// Assert the two implementations agree on the workload, so the timings below
 /// describe the same computation.
-fn cross_check(pinning: Pinning) {
-    let events = event_stream(60, SESSIONS, SERVERS, LOGIN_EVERY);
+fn cross_check(pinning: Pinning, durability: Durability) {
+    let events = event_stream(HISTORY + DURABILITY_BATCH, SESSIONS, SERVERS, LOGIN_EVERY);
     let reference = run_reference(lower(10, pinning), &events);
 
     let mut server = ServerHarness::new("xcheck", 10, pinning);
+    server
+        .state
+        .set_durability(durability)
+        .expect("set durability");
     let server_verdicts = server.run(&events);
+    server.state.flush().expect("flush cross-check");
+    let mut local = local_authorizer(10, pinning);
+    let local_verdicts: Vec<_> = events
+        .iter()
+        .map(|event| local.is_authorized(&to_event(event)).map(|r| r.allowed()))
+        .collect();
+    assert_eq!(
+        local_verdicts, server_verdicts,
+        "the CPU-only and durable engines must agree"
+    );
+    assert_eq!(
+        local_verdicts, reference,
+        "the incremental engine and reference must agree on every event"
+    );
 
     // Compare shape: which events decided, and how many allows. Exact per-event
     // equality is not required because the server assigns its own timestamps
@@ -134,13 +167,30 @@ fn assert_pin_is_real() {
 }
 
 fn bench(c: &mut Criterion) {
+    let durability = match std::env::var("DOGWOOD_BENCH_DURABILITY") {
+        Err(std::env::VarError::NotPresent) => Durability::EveryEvent,
+        Ok(mode) if mode == "every-event" => Durability::EveryEvent,
+        Ok(mode) if mode == "periodic" => Durability::Periodic {
+            max_events: 32,
+            max_interval: Duration::from_millis(10),
+        },
+        other => panic!("DOGWOOD_BENCH_DURABILITY must be every-event or periodic, got {other:?}"),
+    };
+    eprintln!("Server benchmark durability: {durability:?}");
+    eprintln!(
+        "Server time is per {DURABILITY_BATCH}-submit batch including final flush; throughput is submissions/s."
+    );
+    eprintln!("Periodic acknowledgements can be lost on a crash; EveryEvent does not allow this.");
     report_floor();
     assert_pin_is_real();
     for pinning in [Pinning::Unpinned, Pinning::PinnedSession] {
-        cross_check(pinning);
+        cross_check(pinning, durability);
     }
 
     let events = event_stream(HISTORY, SESSIONS, SERVERS, LOGIN_EVERY);
+    let stream = event_stream(HISTORY + DURABILITY_BATCH, SESSIONS, SERVERS, LOGIN_EVERY);
+    let submissions = &stream[HISTORY..];
+    let local_history: Vec<_> = events.iter().map(to_event).collect();
     // The measured event: the first *decision* after the warm-up history. Taking
     // the stream's last element does not work — index `HISTORY` is a multiple of
     // `LOGIN_EVERY`, hence a history-only `Login`, which yields no verdict and would
@@ -151,6 +201,24 @@ fn bench(c: &mut Criterion) {
         .find(|e| e.decides)
         .expect("a decision event after the history");
     assert!(probe.decides, "the probe event must be a decision point");
+    // The allowing probe above never matches a forbid. To time the denying path on the same
+    // history, move it to the server and session of the latest preloaded `blocked0` Login, which
+    // every rule set (pinned or not) denies. `compare/` times the same two probes on every engine
+    // (Dogwood included) in one binary, in combined and separate layouts.
+    let login = events
+        .iter()
+        .rev()
+        .find(|e| e.user == "blocked0")
+        .expect("a blocked0 Login in the history");
+    let deny_probe = GenEvent {
+        server: login.server.clone(),
+        session: login.session.clone(),
+        ..probe.clone()
+    };
+    let probes = [
+        ("", to_event(&probe), true),
+        ("-deny", to_event(&deny_probe), false),
+    ];
 
     let mut group = c.benchmark_group("decide");
 
@@ -166,30 +234,39 @@ fn bench(c: &mut Criterion) {
             // alternative is a benchmark nobody runs.
             group.sample_size(if count >= 10_000 { 10 } else { 20 });
 
-            // ── reference: in-memory, non-durable, rescans history ──
-            group.bench_with_input(
-                BenchmarkId::new("reference", &id),
-                &(count, pinning),
-                |b, &(count, pinning)| {
-                    b.iter_batched_ref(
-                        || {
-                            // Fresh authorizer warmed with the history.
-                            let mut a = Authorizer::new(lower(count, pinning));
-                            for e in &events {
-                                let _ = a.is_authorized(&to_event(e));
-                            }
-                            a
-                        },
-                        |authorizer| {
-                            let event = to_event(&probe);
-                            std::hint::black_box(authorizer.is_authorized(&event));
-                        },
-                        criterion::BatchSize::SmallInput,
-                    );
-                },
-            );
+            // ── reference (in-memory, non-durable, rescans history) and local (incremental,
+            // no encoding or storage): each timed call records and decides one probe ──
+            group.throughput(Throughput::Elements(1));
+            for (engine, build) in [
+                ("reference", reference_authorizer as fn(_, _) -> _),
+                ("local", local_authorizer),
+            ] {
+                let warm = || {
+                    let mut authorizer = build(count, pinning);
+                    for event in &local_history {
+                        let _ = authorizer.is_authorized(event);
+                    }
+                    authorizer
+                };
+                for (suffix, probe, allowed) in &probes {
+                    group.bench_function(BenchmarkId::new(format!("{engine}{suffix}"), &id), |b| {
+                        // Untimed, and only for selected benchmarks: the probe's intended verdict.
+                        let verdict = warm().is_authorized(probe).map(|r| r.allowed());
+                        assert_eq!(verdict, Some(*allowed), "{engine}{suffix} probe at {id}");
+                        b.iter_batched_ref(
+                            warm,
+                            |authorizer| {
+                                std::hint::black_box(authorizer.is_authorized(probe));
+                            },
+                            criterion::BatchSize::PerIteration,
+                        );
+                    });
+                }
+            }
 
-            // ── server: durable (fsync per event), incremental ──
+            // A fixed batch includes periodic fsyncs rather than repeatedly
+            // sampling only the first unsynced submission of a fresh engine.
+            group.throughput(Throughput::Elements(DURABILITY_BATCH as u64));
             group.bench_with_input(
                 BenchmarkId::new("server", &id),
                 &(count, pinning),
@@ -197,13 +274,16 @@ fn bench(c: &mut Criterion) {
                     b.iter_batched_ref(
                         || {
                             let mut h = ServerHarness::new("decide", count, pinning);
+                            h.state.set_durability(durability).expect("set durability");
                             h.run(&events);
+                            h.state.flush().expect("flush preload");
                             h
                         },
                         |harness| {
-                            std::hint::black_box(harness.submit(&probe));
+                            std::hint::black_box(harness.run(submissions));
+                            harness.state.flush().expect("flush timed submissions");
                         },
-                        criterion::BatchSize::SmallInput,
+                        criterion::BatchSize::PerIteration,
                     );
                 },
             );

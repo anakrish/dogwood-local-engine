@@ -13,3 +13,8 @@ target/
 __pycache__/
 .DS_Store
 .exploration
+
+# Engines pinned and cloned by dogwood-performance/compare/scripts/fetch-external.sh.
+dogwood-performance/.external/
+# The comparison crate is a standalone workspace whose lockfile pins its benchmark build.
+!dogwood-performance/compare/Cargo.lock

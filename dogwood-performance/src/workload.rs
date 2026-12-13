@@ -160,9 +160,16 @@ pub const WINDOW_SECONDS: usize = 3600;
 ///
 /// A single leading `permit` makes `Read` allowable at all.
 pub fn policy_set(count: usize) -> String {
+    policy_set_rules(0..count)
+}
+
+/// [`policy_set`] restricted to the rules `r{i}` for `i` in `indices`, in that order, after the
+/// same leading `permit`. `policy_set_rules([i])` is one member of [`policy_set`] deployed on its
+/// own, with the same text, id, and `blocked{i}` user.
+pub fn policy_set_rules(indices: impl IntoIterator<Item = usize>) -> String {
     let mut out = String::new();
     out.push_str("permit ( principal, action == Drupe::Action::\"Read\", resource );\n");
-    for i in 0..count {
+    for i in indices {
         out.push_str(&format!(
             r#"
 @id("r{i}")

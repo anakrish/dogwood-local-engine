@@ -1,0 +1,42 @@
+# Dogwood's `decide_latency` workload on Dogwood (local and reference), Junco and TL;DR: an untimed
+# differential check, and Criterion lanes for every engine in one binary, in two layouts.
+#
+# A standalone workspace, not a member of the Dogwood workspace: only this crate needs the external
+# engines, which `scripts/fetch-external.sh` clones at pinned commits into `../.external/`
+# (git-ignored). The main workspace and its lockfile never see them.
+[package]
+name = "dogwood-compare"
+version = "0.0.0"
+edition = "2024"
+# Junco requires 1.98.1.
+rust-version = "1.98.1"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The same frontend revision, workload generator, renderer, and local engine as `decide_latency`.
+dogwood-language = { git = "https://github.com/dogwood-policy/dogwood", rev = "929f49e7305534ac61ef06cf8e47269c596dc851", version = "1.1" }
+dogwood-local-engine = { path = "../../dogwood-local-engine" }
+dogwood-performance = { path = ".." }
+# Junco, with the features its own benchmarks build.
+junco-policy = { path = "../.external/junco-policy-main" }
+history-store = { path = "../.external/junco-policy-main/crates/history-store", default-features = false, features = ["runtime", "std"] }
+history-semantics = { path = "../.external/junco-policy-main/crates/history-semantics", default-features = false, features = ["runtime", "std", "cache"] }
+history-syntax = { path = "../.external/junco-policy-main/crates/history-syntax", default-features = false, features = ["std"] }
+# TL;DR. Its manifest finds regorus at `../.external/regorus-optional-vstd`.
+tldr-policy = { path = "../.external/junco-alt-take1" }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "engines"
+harness = false
+
+[[bench]]
+name = "breakdown"
+harness = false
+
+[[test]]
+name = "differential"
